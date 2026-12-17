@@ -30,6 +30,7 @@
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_model.h"
@@ -116,6 +117,44 @@ TEST(TestApplyPluginTool, TestNoop) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto model, Model::CreateFromBuffer(serialized));
 
   EXPECT_EQ(model.Get()->NumSubgraphs(), 1);
+}
+
+TEST(TestApplyPluginTool, TestNoopStripQuantization) {
+  auto run = MakeBaseRun(ApplyPluginRun::Cmd::NOOP, "mul_quant.tflite");
+  run->strip_quantization = true;
+  std::stringstream out;
+  run->outs.push_back(out);
+  LITERT_ASSERT_OK(ApplyPlugin(std::move(run)));
+
+  std::string out_str = out.str();
+  BufferRef<uint8_t> serialized(out_str.data(), out_str.size());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto model, Model::CreateFromBuffer(serialized));
+  const auto& subgraph = *model.Get()->MainSubgraph();
+  ASSERT_FALSE(subgraph.Inputs().empty());
+  for (const auto* tensor : subgraph.Tensors()) {
+    EXPECT_EQ(tensor->Type().second.ranked_tensor_type.element_type,
+              kLiteRtElementTypeFloat32);
+    EXPECT_EQ(tensor->Qparams().first, kLiteRtQuantizationNone);
+  }
+}
+
+TEST(TestApplyPluginTool, TestApplyStripQuantization) {
+  auto run = MakeBaseRun(ApplyPluginRun::Cmd::APPLY, "mul_quant.tflite");
+  run->strip_quantization = true;
+  std::stringstream out;
+  run->outs.push_back(out);
+  LITERT_ASSERT_OK(ApplyPlugin(std::move(run)));
+
+  const auto out_str = out.str();
+  BufferRef<uint8_t> serialized(out_str.data(), out_str.size());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto model, Model::CreateFromBuffer(serialized));
+  const auto& subgraph = *model.Get()->MainSubgraph();
+  ASSERT_EQ(subgraph.Ops().size(), 1);
+  EXPECT_EQ(subgraph.Ops().front()->OpCode(), kLiteRtOpCodeTflCustom);
+  for (const auto* tensor : subgraph.Inputs()) {
+    EXPECT_EQ(tensor->Type().second.ranked_tensor_type.element_type,
+              kLiteRtElementTypeFloat32);
+  }
 }
 
 TEST(TestApplyPluginTool, TestPartitionBadConfig) {
