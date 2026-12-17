@@ -67,6 +67,7 @@
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/int8_swiglu_match.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_op.h"
@@ -83,6 +84,7 @@
 #include "litert/vendors/nvidia/compiler/rotated_linear_gemm_group_plugin.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
 #include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
+#include "litert/vendors/nvidia/compiler/shared_kv_heads_match.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
@@ -3619,8 +3621,8 @@ std::optional<QuantRope> ParseQuantRope(const Op& op) {
 
 // Whether the odml.rope `op` rotates the head norm of a quant projection, as
 // MatchQuantQkvRope takes it: (TRANSPOSE | RESHAPE) <- CAST <- odml.rms_norm
-// <- CAST <- DEQUANTIZE <- RESHAPE <- FULLY_CONNECTED. No other odml.rope
-// has a lowering (the Gemma 4 26B's stays on the CPU).
+// <- CAST <- DEQUANTIZE <- RESHAPE <- FULLY_CONNECTED. Other odml.rope ops are
+// only selected when matched as shared-KV heads (SharedKvHeadsOf).
 bool IsRopeOfQuantProjection(const Op& op) {
   Tensor value = op.Inputs()[0];
   const auto producer =
@@ -3647,6 +3649,39 @@ bool IsRopeOfQuantProjection(const Op& op) {
   }
   const auto product = value.GetDefiningOp();
   return product && IsQuantFullyConnected(*product);
+}
+
+// The shared-KV heads `rope` belongs to, when the builder lowers them as one
+// qkv_norm_rope plugin.
+std::optional<SharedKvHeads> SharedKvHeadsOf(const Op& rope,
+                                             const char** decline = nullptr) {
+  const auto fail = [decline](const char* reason) -> std::nullopt_t {
+    if (decline != nullptr) *decline = reason;
+    return std::nullopt;
+  };
+  if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_SHARED_KV_HEADS",
+                  /*default_value=*/true)) {
+    return fail("LITERT_NVIDIA_TENSORRT_FUSE_SHARED_KV_HEADS=0");
+  }
+  if (!Fp16ActivationsEnabled()) {
+    return fail("FP16/BF16 activations are disabled");
+  }
+  if (DecodeSlotsRequested() >= 2) {
+    return fail("batched decode slot engines requested");
+  }
+  auto site = MatchSharedKvHeads(rope, decline);
+  if (!site.has_value()) {
+    return std::nullopt;
+  }
+  const LiteRtNvidiaQkvNormRopeParams params = {
+      site->tokens,        site->heads,         site->kv_heads,
+      site->depth,         site->rotary,        /*has_v_norm=*/1,
+      site->epsilon,       site->min_timescale, site->max_timescale,
+      /*kv_fp16=*/0,       /*shared_kv=*/1};
+  if (!LiteRtNvidiaQkvNormRopeSupports(&params)) {
+    return fail("qkv_norm_rope kernel does not support these parameters");
+  }
+  return site;
 }
 
 // odml.factorized_mlp(x FLOAT16 [.., 2 C], six centered INT2 weights) -> y
@@ -3805,7 +3840,24 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     return ParseQkvNormRope(op).has_value();
   }
   if (name == "odml.rope") {
-    return ParseQuantRope(op).has_value() && IsRopeOfQuantProjection(op);
+    if (ParseQuantRope(op).has_value() && IsRopeOfQuantProjection(op)) {
+      return true;
+    }
+    const char* decline = nullptr;
+    if (SharedKvHeadsOf(op, &decline).has_value()) {
+      return true;
+    }
+    if (decline != nullptr && !op.Inputs().empty() &&
+        IsFloatLike(op.Inputs()[0].ElementType())) {
+      if (const auto type = op.Inputs()[0].RankedTensorType();
+          type && type->Layout().Rank() == 4 &&
+          type->Layout().Dimensions()[2] >= 1 &&
+          type->Layout().Dimensions()[2] <= kSharedKvHeadsMaxTokens) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX shared-KV heads declined: %s", decline);
+      }
+    }
+    return false;
   }
   if (name == "odml.factorized_mlp") {
     return ParseQuantFactorizedMlpComposite(op).has_value();
@@ -5846,6 +5898,7 @@ class TensorRtGraphBuilder {
     for (size_t i = 0; i < num_ops_to_lower; ++i) {
       op_order_[ops[i].Get()] = i;
     }
+    LITERT_RETURN_IF_ERROR(FindSharedKvHeads(subgraph));
     LITERT_RETURN_IF_ERROR(FindPrefillAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindCompositeAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
@@ -8274,12 +8327,14 @@ class TensorRtGraphBuilder {
       const std::string& output_name, int32_t gate = 0,
       absl::Span<const absl::Span<const uint8_t>> block_scales = {},
       const NormFusion* norm = nullptr, bool output_fp32 = false,
-      bool scales_fp32 = false) {
+      bool scales_fp32 = false, int32_t gate_first = 0, int32_t gate_size = 0,
+      nvinfer1::ITensor** second_output = nullptr) {
     const int64_t activation_rows = GemmRows(activation);
     const bool blockwise = info.scale_block != 0;
-    // The blockwise GEMV has a gate mode; the per-channel one needs the GEMM.
-    const bool gemm =
-        !BatchedGemvTakes(activation_rows) || (gate != 0 && !blockwise);
+    // The blockwise GEMV and ranged INT8 SwiGLU GEMV have a gate mode; a
+    // whole-weight per-channel gate needs the GEMM.
+    const bool gemm = !BatchedGemvTakes(activation_rows) ||
+                      (gate != 0 && !blockwise && gate_size == 0);
     if ((output_fp32 || scales_fp32) && (gemm || blockwise)) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "FP32 output/scales require per-channel GEMV");
@@ -8459,7 +8514,7 @@ class TensorRtGraphBuilder {
         norm != nullptr ? norm->multiplier : 1.0f, row_positions,
         /*int8_blockwise=*/gemm && info.scale_block != 0 &&
             Int8BlockwiseGemmRequested(graph_has_gated_delta_net_),
-        /*slot_rows=*/false, output_fp32, scales_fp32));
+        /*slot_rows=*/false, output_fp32, scales_fp32, gate_first, gate_size));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create CUDA subbyte GEMV plugin");
@@ -8483,6 +8538,18 @@ class TensorRtGraphBuilder {
     }
     layer->setName(KeepName(UniqueName(output_name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(output_name)));
+    if (gate_size != 0 && info.rows > 2 * gate_size) {
+      if (layer->getOutput(1) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "CUDA subbyte GEMV plugin lacks its plain output");
+      }
+      layer->getOutput(1)->setName(
+          KeepName(UniqueName(output_name + "_plain")));
+      plugin_backed_tensors_.insert(layer->getOutput(1));
+      if (second_output != nullptr) {
+        *second_output = layer->getOutput(1);
+      }
+    }
     owned_plugins_.push_back(std::move(plugin));
     uses_cuda_subbyte_gemv_ = true;
     plugin_backed_tensors_.insert(layer->getOutput(0));
@@ -8846,18 +8913,106 @@ class TensorRtGraphBuilder {
       }
       group.push_back(user);
     }
-    if (group.size() <= 1) {
-      return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
-    }
-    for (const auto& member : group) {
-      if (auto plan_it = fp32_logits_plans_.find(member.Get());
-          plan_it != fp32_logits_plans_.end()) {
-        LogFp32LogitsKeptBf16(plan_it->second, "grouped in GEMV group");
-      }
-    }
     std::sort(group.begin(), group.end(), [&](const Op& a, const Op& b) {
       return op_order_[a.Get()] < op_order_[b.Get()];
     });
+    std::optional<size_t> gated_member;
+    std::optional<SiluSwigluSite> gated_site;
+    Int8SwigluGroupLayout gated_layout;
+    if (!group.empty() && group.front().Get() == op.Get() &&
+        EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_INT8_SWIGLU",
+                   /*default_value=*/true) &&
+        EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_SWIGLU",
+                   /*default_value=*/true) &&
+        GemmRows(activation) == 1 && DecodeSlotsRequested() < 2 &&
+        norm == nullptr && first.bit_width == 8 && first.scale_block == 0) {
+      size_t qualifying = 0;
+      const char* decline_reason = nullptr;
+      for (size_t i = 0; i < group.size(); ++i) {
+        const char* reason = nullptr;
+        auto site = MatchSiluSwiglu(group[i], graph_outputs_, &reason);
+        if (!site.has_value()) {
+          if (reason != nullptr && decline_reason == nullptr) {
+            decline_reason = reason;
+          }
+          continue;
+        }
+        bool ok = !IsOpClaimedByPriorPass(group[i].Get()) &&
+                  fp32_logits_plans_.count(group[i].Get()) == 0;
+        const size_t fc_order = op_order_.at(group[i].Get());
+        for (LiteRtOp member : site->members) {
+          if (!ok) break;
+          const auto it = op_order_.find(member);
+          ok = it != op_order_.end() && !IsOpClaimedByPriorPass(member) &&
+               it->second > fc_order;
+        }
+        if (!ok) {
+          if (decline_reason == nullptr) {
+            decline_reason = "site ops are claimed, out of order, or FP32";
+          }
+          continue;
+        }
+        ++qualifying;
+        gated_member = i;
+        gated_site = std::move(*site);
+      }
+      if (qualifying == 1) {
+        std::vector<int32_t> probe_rows;
+        probe_rows.reserve(group.size());
+        int64_t probe_total = 0;
+        bool rows_ok = true;
+        for (const auto& member : group) {
+          const auto info = InspectSubbyteGemvWeights(member.Inputs()[1]);
+          if (!info.HasValue()) {
+            rows_ok = false;
+            break;
+          }
+          probe_rows.push_back(info->rows);
+          probe_total += info->rows;
+        }
+        if (rows_ok && probe_total <= std::numeric_limits<int32_t>::max()) {
+          gated_layout = LayoutInt8SwigluGroup(probe_rows, *gated_member);
+          if (!LiteRtNvidiaInt8SwigluGemvSupports(
+                  first.columns, static_cast<int32_t>(probe_total),
+                  gated_layout.gate_first, gated_layout.gate_size)) {
+            LITERT_LOG(LITERT_INFO,
+                       "NVIDIA TensorRT-RTX INT8 SwiGLU GEMV declined: shape "
+                       "not supported (rows=%lld K=%d gate_first=%d "
+                       "gate_size=%d)",
+                       static_cast<long long>(probe_total), first.columns,
+                       gated_layout.gate_first, gated_layout.gate_size);
+            gated_member.reset();
+            gated_site.reset();
+          }
+        } else {
+          gated_member.reset();
+          gated_site.reset();
+        }
+      } else {
+        if (qualifying > 1) {
+          LITERT_LOG(LITERT_INFO,
+                     "NVIDIA TensorRT-RTX INT8 SwiGLU GEMV declined: multiple "
+                     "gated members in group");
+        } else if (decline_reason != nullptr) {
+          LITERT_LOG(LITERT_INFO,
+                     "NVIDIA TensorRT-RTX INT8 SwiGLU GEMV declined: %s",
+                     decline_reason);
+        }
+        gated_member.reset();
+        gated_site.reset();
+      }
+    }
+    if (group.size() <= 1 && !gated_member.has_value()) {
+      return AddCudaSubbyteGemvForSingleOp(op, activation, compute_type, norm);
+    }
+    if (group.size() > 1) {
+      for (const auto& member : group) {
+        if (auto plan_it = fp32_logits_plans_.find(member.Get());
+            plan_it != fp32_logits_plans_.end()) {
+          LogFp32LogitsKeptBf16(plan_it->second, "grouped in GEMV group");
+        }
+      }
+    }
     if (group.front().Get() != op.Get()) {
       return Error(kLiteRtStatusErrorCompilation,
                    "CUDA subbyte GEMV group does not start at the current op");
@@ -8890,6 +9045,89 @@ class TensorRtGraphBuilder {
 
     SubbyteGemvWeights group_info = first;
     group_info.rows = static_cast<int32_t>(total_rows);
+    const int axis = activation_dims.nbDims - 1;
+    if (gated_member.has_value()) {
+      nvinfer1::ITensor* plain_output = nullptr;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* gated_output,
+          AddSubbyteGemvPlugin(
+              activation, group_info, members, absl::MakeConstSpan(scales),
+              suffix, "cuda_subbyte_gemv_group" + suffix,
+              kLiteRtNvidiaGemmGateSilu, absl::MakeConstSpan(block_scales),
+              norm, /*output_fp32=*/false, /*scales_fp32=*/false,
+              gated_layout.gate_first, gated_layout.gate_size, &plain_output));
+      if (gated_layout.plain_rows > 0 && plain_output == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "CUDA INT8 SwiGLU GEMV plugin lacks its plain output");
+      }
+      nvinfer1::ITensor* first_output = nullptr;
+      for (size_t i = 0; i < group.size(); ++i) {
+        if (i == *gated_member) {
+          LITERT_ASSIGN_OR_RETURN(auto out_type,
+                                  gated_site->output->RankedTensorType());
+          LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+          auto* out = gated_output;
+          const auto got_dims = out->getDimensions();
+          bool same_dims = got_dims.nbDims == out_dims.nbDims;
+          for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+            same_dims = got_dims.d[d] == out_dims.d[d];
+          }
+          if (!same_dims) {
+            LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+          }
+          LITERT_RETURN_IF_ERROR(SetOutputTensor(*gated_site->output, out));
+          unlowered_ops_.insert(gated_site->members.begin(),
+                                gated_site->members.end());
+          if (i != 0) {
+            unlowered_ops_.insert(group[i].Get());
+          }
+        } else {
+          LITERT_ASSIGN_OR_RETURN(
+              auto* slice,
+              SliceTensorStatic(
+                  plain_output, axis, gated_layout.plain_offset[i],
+                  row_counts[i],
+                  "cuda_subbyte_gemv_slice_" +
+                      std::to_string(group[i].Inputs()[1].TensorIndex())));
+          LITERT_ASSIGN_OR_RETURN(auto out_type,
+                                  group[i].Outputs()[0].RankedTensorType());
+          LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
+          const auto slice_dims = slice->getDimensions();
+          bool same_dims = slice_dims.nbDims == out_dims.nbDims;
+          for (int d = 0; same_dims && d < out_dims.nbDims; ++d) {
+            same_dims = slice_dims.d[d] == out_dims.d[d];
+          }
+          if (!same_dims) {
+            LITERT_ASSIGN_OR_RETURN(slice, ReshapeTensor(slice, out_dims));
+          }
+          if (i == 0) {
+            first_output = slice;
+          } else {
+            fused_gemv_outputs_[group[i].Get()] = slice;
+          }
+          gemv_group_slices_[group[i].Get()] = {plain_output,
+                                                gated_layout.plain_offset[i],
+                                                row_counts[i],
+                                                gated_layout.plain_rows};
+        }
+      }
+      if (group.size() > 1) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX fused CUDA subbyte GEMV group: ops=%zu "
+                   "bits=%d N=%lld K=%d tensors=%s",
+                   group.size(), first.bit_width,
+                   static_cast<long long>(total_rows), first.columns,
+                   suffix.c_str() + 1);
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused CUDA INT8 SwiGLU GEMV: N=%d K=%d "
+                 "rows=%d tensor=%u spelling=%s",
+                 gated_layout.gate_size, first.columns, group_info.rows,
+                 group[*gated_member].Inputs()[1].TensorIndex(),
+                 gated_site->members.size() == 1 ? "composite" : "ops");
+      return first_output;
+    }
+
     LITERT_ASSIGN_OR_RETURN(
         auto* fused,
         AddSubbyteGemvPlugin(activation, group_info, members,
@@ -8897,7 +9135,6 @@ class TensorRtGraphBuilder {
                              "cuda_subbyte_gemv_group" + suffix, /*gate=*/0,
                              absl::MakeConstSpan(block_scales), norm));
 
-    const int axis = activation_dims.nbDims - 1;
     nvinfer1::ITensor* first_output = nullptr;
     int32_t offset = 0;
     for (size_t i = 0; i < group.size(); ++i) {
@@ -18595,6 +18832,7 @@ class TensorRtGraphBuilder {
       auto fused =
           AddCudaSubbyteGemvGroup(op, gemv_activation, compute_type, norm_ptr);
       if (fused.HasValue()) {
+        if (*fused == nullptr) return {};
         if ((*fused)->getType() == nvinfer1::DataType::kFLOAT) {
           if (auto plan_it = fp32_logits_plans_.find(op.Get());
               plan_it != fp32_logits_plans_.end()) {
@@ -26330,12 +26568,10 @@ class TensorRtGraphBuilder {
 
   // True when K and V outputs feed a single cache update over FP16 in-place
   // caches and do not escape as subgraph outputs (skip prefill and INT8).
-  bool ShouldEmitFp16Kv(const Op& op) const {
+  bool ShouldEmitFp16Kv(const Tensor& k, const Tensor& v) const {
     if (!LocalKvFastWriteEnabled() || !Fp16ActivationsEnabled()) {
       return false;
     }
-    const Tensor k = op.Outputs()[1];
-    const Tensor v = op.Outputs()[2];
     if (graph_outputs_.count(k.Get()) != 0 ||
         graph_outputs_.count(v.Get()) != 0) {
       return false;
@@ -26364,6 +26600,10 @@ class TensorRtGraphBuilder {
            raw_v != raw_input_map_.end() && raw_v->second != nullptr &&
            raw_k->second->getType() == nvinfer1::DataType::kHALF &&
            raw_v->second->getType() == nvinfer1::DataType::kHALF;
+  }
+
+  bool ShouldEmitFp16Kv(const Op& op) const {
+    return ShouldEmitFp16Kv(op.Outputs()[1], op.Outputs()[2]);
   }
 
   // What becomes of the odml.cache_update that an odml.qkv_norm_rope's keys
@@ -26395,17 +26635,18 @@ class TensorRtGraphBuilder {
            quant_regions_.count(op) == 0 &&
            moe_input_rot_anchors_.count(op) == 0 &&
            hc_inject_norm_anchor_ops_.count(op) == 0 &&
+           shared_kv_heads_anchor_ops_.count(op) == 0 &&
            unlowered_ops_.count(op) == 0 &&
            !ParseQuantCacheUpdate(update).has_value() &&
            !ParseGeneralCacheUpdate(update).has_value();
   }
 
   // Whether the parameters or the start indices of `update` may be computed
-  // from an output of `composite`: its plugin, which takes them as inputs,
-  // would then be on a cycle. Looks a bounded number of ops back and answers
-  // yes beyond it.
-  static bool UpdatePositionsMayDependOn(const Op& update,
-                                         const Op& composite) {
+  // from an output of any op in `producers`: its plugin, which takes them as
+  // inputs, would then be on a cycle. Looks a bounded number of ops back and
+  // answers yes beyond it.
+  static bool UpdatePositionsMayDependOn(
+      const Op& update, const std::unordered_set<LiteRtOp>& producers) {
     std::unordered_set<LiteRtOp> seen;
     std::vector<Tensor> pending = {update.Inputs()[2], update.Inputs()[5],
                                    update.Inputs()[6]};
@@ -26416,7 +26657,7 @@ class TensorRtGraphBuilder {
       if (tensor.IsSubgraphInput() || tensor.HasWeights()) continue;
       const auto producer = tensor.GetDefiningOp();
       if (!producer) continue;
-      if (producer->Get() == composite.Get()) return true;
+      if (producers.count(producer->Get()) != 0) return true;
       if (!seen.insert(producer->Get()).second) continue;
       if (--budget < 0) return true;
       for (const auto& input : producer->Inputs()) pending.push_back(input);
@@ -26424,10 +26665,11 @@ class TensorRtGraphBuilder {
     return false;
   }
 
-  // Whether the plugin of the odml.qkv_norm_rope `op` writes its keys and
-  // values into the KV caches itself, so that the odml.cache_update they go
-  // to emits nothing (LowerCompositeQkvNormRope, FinishFusedKvWrite), and in
-  // which of the update's two forms. It does when all of this holds:
+  // Whether the plugin of the odml.qkv_norm_rope (or shared-KV heads) writes
+  // its keys and values into the KV caches itself, so that the
+  // odml.cache_update they go to emits nothing (LowerCompositeQkvNormRope,
+  // LowerSharedKvHeads, FinishFusedKvWrite), and in which of the update's two
+  // forms. It does when all of this holds:
   //   1. LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE is not 0, and the engine is
   //      neither a megakernel body nor built with batched slot engines, whose
   //      twins are of the plugin without the caches and of the native update.
@@ -26442,16 +26684,16 @@ class TensorRtGraphBuilder {
   //      caches are graph outputs, and no prefill attention join passes
   //      through the update: what makes the write a state updated in place
   //      (NoteInPlaceState), with no reader of the rows before the write.
-  //   6. The update's parameters and start indices do not come from the
-  //      composite.
+  //   6. The update's parameters and start indices do not come from `producers`.
   // The form is the ring's when the update writes several rows into a ring
   // (the verify step's local layers, as in LowerCompositeCacheUpdate), else
   // the linear one: all the rows at the start indices, clamped.
-  FusedKvWritePlan PlanFusedKvWrite(const Op& op,
+  FusedKvWritePlan PlanFusedKvWrite(const Tensor& k, const Tensor& v,
+                                    const std::vector<LiteRtOp>& producers,
                                     const QkvNormRopeOp& parsed) const {
     FusedKvWritePlan plan;
     std::optional<DecodeCacheUpdateLayout> layout;
-    for (const auto& use : op.Outputs()[1].Uses()) {
+    for (const auto& use : k.Uses()) {
       if (use.user_arg_ind != 0 ||
           use.user.Code() != kLiteRtOpCodeShloComposite ||
           CompositeOpName(use.user) != "odml.cache_update") {
@@ -26466,13 +26708,15 @@ class TensorRtGraphBuilder {
     if (!plan.update.has_value()) return plan;
     const Op& update = *plan.update;
     const auto& p = parsed.params;
+    const std::unordered_set<LiteRtOp> producer_set(producers.begin(),
+                                                    producers.end());
     if (!FuseKvWriteEnabled()) {
       plan.decline = "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE=0";
     } else if (megakernel_body_) {
       plan.decline = "megakernel body";
     } else if (DecodeSlotsRequested() >= 2) {
       plan.decline = "batched decode slot engines requested";
-    } else if (!ShouldEmitFp16Kv(op)) {
+    } else if (!ShouldEmitFp16Kv(k, v)) {
       plan.decline =
           "the keys and values are not the FP16 rows of one in-place cache "
           "update";
@@ -26496,7 +26740,7 @@ class TensorRtGraphBuilder {
       plan.decline = "an updated cache is not a graph output";
     } else if (FindPrefillAttentionJoin(update).has_value()) {
       plan.decline = "a prefill attention join passes through the update";
-    } else if (UpdatePositionsMayDependOn(update, op)) {
+    } else if (UpdatePositionsMayDependOn(update, producer_set)) {
       plan.decline = "the update's positions come from the composite";
     } else {
       plan.mode = layout->rows > 1 && layout->rows < layout->seq &&
@@ -26505,6 +26749,12 @@ class TensorRtGraphBuilder {
                       : kQkvKvWriteLinear;
     }
     return plan;
+  }
+
+  FusedKvWritePlan PlanFusedKvWrite(const Op& op,
+                                    const QkvNormRopeOp& parsed) const {
+    return PlanFusedKvWrite(op.Outputs()[1], op.Outputs()[2], {op.Get()},
+                            parsed);
   }
 
   // INT32 zeros in the shape of an update's parameters ([1, 1, 1, 7]) or of
@@ -26631,6 +26881,171 @@ class TensorRtGraphBuilder {
       if (o > 0 && kv_write) continue;
       LITERT_RETURN_IF_ERROR(
           SetOutputTensor(op.Outputs()[o], layer->getOutput(o)));
+    }
+    if (kv_write) {
+      pending_kv_writes_[fused.update->Get()] = {layer, caches[0], caches[1]};
+    }
+    return {};
+  }
+
+  // Finds shared-KV attention head subgraphs (SharedKvHeadsOf) and claims
+  // their member ops for lowering into the CUDA qkv_norm_rope plugin with
+  // shared_kv = 1, anchored at whichever of rope_q and rope_k comes first.
+  Expected<void> FindSharedKvHeads(const Subgraph& subgraph) {
+    if (megakernel_body_) {
+      return {};
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op_order_.count(op.Get()) == 0 ||
+          op.Code() != kLiteRtOpCodeShloComposite ||
+          CompositeOpName(op) != "odml.rope") {
+        continue;
+      }
+      const auto site = SharedKvHeadsOf(op);
+      if (!site.has_value() || op.Get() != site->rope_q) {
+        continue;
+      }
+      for (LiteRtOp member : site->members) {
+        if (op_order_.count(member) == 0 || unlowered_ops_.count(member) != 0) {
+          const Op member_op(subgraph.ctx(), member);
+          std::string label =
+              "code=" + std::to_string(static_cast<int>(member_op.Code()));
+          if (member_op.Code() == kLiteRtOpCodeShloComposite) {
+            label += " (" + CompositeOpName(member_op) + ")";
+          }
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Shared-KV attention heads member op " + label +
+                           " is missing from the partition or already claimed");
+        }
+      }
+      const LiteRtOp anchor =
+          op_order_.at(site->rope_q) < op_order_.at(site->rope_k)
+              ? site->rope_q
+              : site->rope_k;
+      const size_t anchor_pos = op_order_.at(anchor);
+      const Tensor outputs[3] = {site->q, site->k, site->v};
+      for (const auto& out : outputs) {
+        for (const auto& use : out.Uses()) {
+          const LiteRtOp user = use.user.Get();
+          if (op_order_.count(user) != 0 && op_order_.at(user) <= anchor_pos) {
+            return Error(
+                kLiteRtStatusErrorCompilation,
+                "Shared-KV attention heads output reader (code=" +
+                    std::to_string(static_cast<int>(use.user.Code())) +
+                    ") precedes the plugin anchor in topological order");
+          }
+        }
+      }
+      for (LiteRtOp member : site->members) {
+        unlowered_ops_.insert(member);
+      }
+      const size_t index = shared_kv_heads_.size();
+      shared_kv_heads_.push_back(*site);
+      shared_kv_heads_anchor_ops_[anchor] = index;
+    }
+    if (!shared_kv_heads_.empty()) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX fused %zu shared-KV attention heads into "
+                 "the CUDA qkv_norm_rope plugin",
+                 shared_kv_heads_.size());
+    }
+    return {};
+  }
+
+  // Sibling of LowerCompositeQkvNormRope for shared-KV attention heads
+  // (Gemma 4 26B-A4B's global layers): mirrors it with has_v_norm = true and
+  // shared_kv = true, leaving LowerCompositeQkvNormRope untouched.
+  Expected<void> LowerSharedKvHeads(const SharedKvHeads& site) {
+    QkvNormRopeOp parsed;
+    auto& p = parsed.params;
+    p.tokens = site.tokens;
+    p.heads = site.heads;
+    p.kv_heads = site.kv_heads;
+    p.depth = site.depth;
+    p.rotary = site.rotary;
+    p.has_v_norm = 1;
+    p.epsilon = site.epsilon;
+    p.min_timescale = site.min_timescale;
+    p.max_timescale = site.max_timescale;
+    p.kv_fp16 = 0;
+    p.shared_kv = 1;
+
+    LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(site.qkv));
+    LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
+    LITERT_ASSIGN_OR_RETURN(auto* positions, GetTensor(site.positions));
+    if (positions->getType() != nvinfer1::DataType::kINT32) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "qkv_norm_rope positions must be int32");
+    }
+    const Tensor scale_tensors[2] = {site.q_scale, site.k_scale};
+    nvinfer1::ITensor* scales[2] = {nullptr, nullptr};
+    for (int i = 0; i < 2; ++i) {
+      const auto bytes = scale_tensors[i].Weights().Bytes();
+      std::vector<float> values(p.depth);
+      std::memcpy(values.data(), bytes.data(), values.size() * sizeof(float));
+      nvinfer1::Dims dims{};
+      dims.nbDims = 1;
+      dims.d[0] = p.depth;
+      LITERT_ASSIGN_OR_RETURN(
+          scales[i],
+          AddFloatConstant(
+              values, dims,
+              std::string(i == 0 ? "qkv_norm_q_scale_" : "qkv_norm_k_scale_") +
+                  std::to_string(scale_tensors[i].TensorIndex()),
+              nvinfer1::DataType::kFLOAT));
+    }
+    const bool kv_fp16 = ShouldEmitFp16Kv(site.k, site.v);
+    const FusedKvWritePlan fused =
+        PlanFusedKvWrite(site.k, site.v, site.members, parsed);
+    const bool kv_write = fused.mode != kQkvKvWriteNone;
+    if (fused.update.has_value()) {
+      ++kv_write_updates_;
+      if (fused.mode == kQkvKvWriteLinear) ++kv_write_linear_;
+      if (fused.mode == kQkvKvWriteRing) ++kv_write_ring_;
+      if (!kv_write) ++kv_write_declines_[fused.decline];
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQkvNormRopePlugin(
+        p.heads, p.kv_heads, p.depth, p.rotary, /*has_v_norm=*/true, p.epsilon,
+        p.min_timescale, p.max_timescale, kv_fp16, fused.mode,
+        /*shared_kv=*/true));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the qkv_norm_rope plugin");
+    }
+    std::vector<nvinfer1::ITensor*> inputs = {x, positions, scales[0],
+                                              scales[1]};
+    nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
+    if (kv_write) {
+      for (int i = 0; i < 2; ++i) {
+        // Network inputs of FP16 [1, kv_heads, S, depth] (ShouldEmitFp16Kv).
+        caches[i] = raw_input_map_.at(fused.update->Inputs()[3 + i].Get());
+        inputs.push_back(caches[i]);
+      }
+      LITERT_ASSIGN_OR_RETURN(auto* update_params,
+                              ProvisionalKvWritePositions(/*params=*/true));
+      LITERT_ASSIGN_OR_RETURN(auto* start,
+                              ProvisionalKvWritePositions(/*params=*/false));
+      inputs.push_back(update_params);
+      inputs.push_back(start);
+      inputs.push_back(start);
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs.data(),
+                                                     inputs.size(), *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr ||
+        layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the qkv_norm_rope plugin layer");
+    }
+    const std::string name =
+        "cuda_qkv_norm_rope_" + std::to_string(site.qkv.TensorIndex());
+    layer->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    const Tensor outputs[3] = {site.q, site.k, site.v};
+    for (int o = 0; o < 3; ++o) {
+      layer->getOutput(o)->setName(
+          KeepName(UniqueName(name + "_" + std::to_string(o))));
+      if (o > 0 && kv_write) continue;
+      LITERT_RETURN_IF_ERROR(SetOutputTensor(outputs[o], layer->getOutput(o)));
     }
     if (kv_write) {
       pending_kv_writes_[fused.update->Get()] = {layer, caches[0], caches[1]};
@@ -27094,6 +27509,16 @@ class TensorRtGraphBuilder {
     }
     if (name == "odml.qkv_norm_rope") {
       return LowerCompositeQkvNormRope(op);
+    }
+    if (name == "odml.rope") {
+      const char* reason = nullptr;
+      static_cast<void>(SharedKvHeadsOf(op, &reason));
+      return Error(
+          kLiteRtStatusErrorCompilation,
+          std::string(
+              "odml.rope was selected for the shared-KV heads plugin but its "
+              "site did not match in the partition: ") +
+              (reason != nullptr ? reason : "unknown reason"));
     }
     if (name == "odml.short_conv_step") {
       return LowerCompositeShortConvStep(op);
@@ -28216,6 +28641,10 @@ class TensorRtGraphBuilder {
         hc != hc_inject_norm_anchor_ops_.end()) {
       return LowerHcInjectNormBlock(op, hc->second);
     }
+    if (auto heads = shared_kv_heads_anchor_ops_.find(op.Get());
+        heads != shared_kv_heads_anchor_ops_.end()) {
+      return LowerSharedKvHeads(shared_kv_heads_[heads->second]);
+    }
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
     }
@@ -28540,6 +28969,10 @@ class TensorRtGraphBuilder {
   // add (FindPleTailBlocks).
   std::vector<PleTailBlock> ple_tail_blocks_;
   std::unordered_map<LiteRtOp, size_t> ple_tail_anchor_ops_;
+  // Shared-KV attention heads fused into one qkv_norm_rope plugin each,
+  // anchored at whichever of rope_q and rope_k comes first (FindSharedKvHeads).
+  std::vector<SharedKvHeads> shared_kv_heads_;
+  std::unordered_map<LiteRtOp, size_t> shared_kv_heads_anchor_ops_;
   // The statically quantized products (FindQuantRegions): the INT8 values
   // the quant layers produced, by model tensor; the regions, by the op that
   // emits them; the INT8 tensors the product regions will produce and read.
